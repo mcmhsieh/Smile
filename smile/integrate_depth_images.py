@@ -733,7 +733,7 @@ if __name__ == '__main__':
                 plt.tight_layout()
                 stash_fig_page()
 
-    else:
+    elif False:
         combined_rgbd_pcd_points = torch.tensor(np.array(combined_rgbd_pcd.points), dtype=torch.float32)
         combined_rgbd_pcd_colors = torch.tensor(np.array(combined_rgbd_pcd.colors), dtype=torch.float32)
         combined_rgbd_pcd_confidences_tensor = torch.tensor(combined_rgbd_pcd_confidences)
@@ -756,16 +756,90 @@ if __name__ == '__main__':
             unique_voxels, unique_inverse, unique_counts = torch.unique(voxel_indices, sorted=False, return_inverse=True, return_counts=True, dim=0)
 
             voxel_sum_confidence = torch.zeros((unique_voxels.shape[0],), dtype=torch.float32)
-            voxel_sum_confidence.index_add_(dim=0, index=unique_inverse, source=combined_rgbd_pcd_confidences_tensor)
-
             voxel_sum_colour = torch.zeros((unique_voxels.shape[0], 3), dtype=torch.float32)
+
+            # torch.Tensor.index_add_() behaves non-deterministically for floating point tensors on a CUDA device
+            # due to indeterminate ordering of parallel additions.
+            # https://docs.pytorch.org/docs/2.3/generated/torch.Tensor.index_add_.html
+            torch.use_deterministic_algorithms(True)
+            voxel_sum_confidence.index_add_(dim=0, index=unique_inverse, source=combined_rgbd_pcd_confidences_tensor)
             voxel_sum_colour.index_add_(dim=0, index=unique_inverse, source=combined_rgbd_pcd_colors)
-            voxel_mean_colour = voxel_sum_colour / unique_counts[:, None]
+            torch.use_deterministic_algorithms(False)
 
             voxel_origin = voxel_origin.numpy(force=True)
             unique_voxels = unique_voxels.numpy(force=True)
             voxel_sum_confidence = voxel_sum_confidence.numpy(force=True)
-            voxel_mean_colour = voxel_mean_colour.numpy(force=True)
+            voxel_mean_colour = (voxel_sum_colour / unique_counts[:, None]).numpy(force=True)
+
+            voxel_sum_confidence_threshold = np.mean(voxel_sum_confidence[voxel_sum_confidence >= 5]) / 2
+            print('voxel_sum_confidence_threshold', voxel_sum_confidence_threshold)
+
+            peak_voxel_sum_confidences = {}
+            voxel_xyz = voxel_origin + (unique_voxels + 0.5) * voxel_size
+            inlier_mask = ((voxel_xyz[:, 0] > -2) & (voxel_xyz[:, 0] < 2)
+                           & (voxel_xyz[:, 1] > -2) & (voxel_xyz[:, 1] < 2)
+                           & (voxel_xyz[:, 2] > 0) & (voxel_xyz[:, 2] < 2))
+            for idx in np.argsort(voxel_sum_confidence)[::-1]:
+                sum_confidence = voxel_sum_confidence[idx]
+                if sum_confidence < voxel_sum_confidence_threshold:
+                    break
+                xy_key = tuple(voxel_xyz[idx, :2])
+                if inlier_mask[idx] and xy_key not in peak_voxel_sum_confidences:
+                    peak_voxel_sum_confidences[xy_key] = (sum_confidence, voxel_mean_colour[idx, :])
+
+            projected_points = camera_intrinsic_synthetic[:2, :2] @ np.array(list(peak_voxel_sum_confidences.keys())).T + camera_intrinsic_synthetic[:2, 2:]
+            frame_projected_points.append(projected_points)
+
+            if ipython_env:
+                projected_points_sizes = [voxel_sum_confidence for voxel_sum_confidence, colour in peak_voxel_sum_confidences.values()]
+                projected_points_colours = [colour for voxel_sum_confidence, colour in peak_voxel_sum_confidences.values()]
+
+                plt.figure('Projected point confidences', figsize=(16, 10))
+                setup_new_fig_page()
+                plt.suptitle(f'frame idx: {ref_frame_idx}')
+                plt.scatter(*projected_points, s=projected_points_sizes, c=projected_points_colours)
+                plt.ylim(plt.ylim()[::-1])
+                plt.axis('equal')
+                plt.tight_layout()
+                stash_fig_page()
+
+    else:
+        # Use fixed point arithmetic for voxel accumulation since torch.Tensor.index_add_() behaves non-deterministically for
+        # floating point tensors on a CUDA device due to indeterminate ordering of parallel additions.
+        # https://docs.pytorch.org/docs/2.3/generated/torch.Tensor.index_add_.html
+
+        combined_rgbd_pcd_points = torch.tensor(np.array(combined_rgbd_pcd.points), dtype=torch.float32)
+        combined_rgbd_pcd_colors = torch.tensor(np.round(np.array(combined_rgbd_pcd.colors) * 2**32), dtype=torch.int64)
+        combined_rgbd_pcd_confidences_tensor = torch.tensor(np.round(combined_rgbd_pcd_confidences * 2**32), dtype=torch.int64)
+
+        frame_projected_points = []
+        for ref_frame_idx in range(len(key_frame_indices)):
+            print('Computing integration rays ref_frame_idx', ref_frame_idx)
+
+            camera_transform = torch.tensor(synthetic_camera_extrinsics[ref_frame_idx], dtype=torch.float32)
+            pcd_points = camera_transform[:3, :3] @ combined_rgbd_pcd_points.T + camera_transform[:3, 3:]
+
+            scaled_xyz = pcd_points.T / 30
+            scaled_xyz[:, :2] /= scaled_xyz[:, 2:]
+
+            voxel_size = 4 / 64
+            voxel_origin = torch.tensor([-2, -2, 0], dtype=torch.float32)
+
+            voxel_indices = torch.floor((scaled_xyz - voxel_origin) / voxel_size).to(torch.int32)
+
+            unique_voxels, unique_inverse, unique_counts = torch.unique(voxel_indices, sorted=False, return_inverse=True, return_counts=True, dim=0)
+
+            voxel_sum_confidence = torch.zeros((unique_voxels.shape[0],), dtype=torch.int64)
+            voxel_sum_confidence.index_add_(dim=0, index=unique_inverse, source=combined_rgbd_pcd_confidences_tensor)
+
+            voxel_sum_colour = torch.zeros((unique_voxels.shape[0], 3), dtype=torch.int64)
+            voxel_sum_colour.index_add_(dim=0, index=unique_inverse, source=combined_rgbd_pcd_colors)
+
+            voxel_origin = voxel_origin.numpy(force=True)
+            unique_voxels = unique_voxels.numpy(force=True)
+            voxel_sum_confidence = voxel_sum_confidence.numpy(force=True).astype(np.float32) / 2**32
+            voxel_sum_colour = voxel_sum_colour.numpy(force=True).astype(np.float32) / 2**32
+            voxel_mean_colour = voxel_sum_colour / unique_counts[:, None].numpy(force=True)
 
             voxel_sum_confidence_threshold = np.mean(voxel_sum_confidence[voxel_sum_confidence >= 5]) / 2
             print('voxel_sum_confidence_threshold', voxel_sum_confidence_threshold)
@@ -857,9 +931,9 @@ if __name__ == '__main__':
             obs_tsdf_weight[~tsdf_mask] = 0
             signed_distance[~tsdf_mask] = 0
 
-            tsdf_weight_colour[:, :] += torch.sum(torch.concat([(obs_tsdf_weight * signed_distance)[:, None, :],
-                                                                obs_tsdf_weight[:, None, :],
-                                                                obs_tsdf_weight[:, None, :] * view_rgb[None, :, :]], dim=1), dim=0)
+            tsdf_weight_colour[:, :] += torch.sum(torch.cat([(obs_tsdf_weight * signed_distance)[:, None, :],
+                                                             obs_tsdf_weight[:, None, :],
+                                                             obs_tsdf_weight[:, None, :] * view_rgb[None, :, :]], dim=1), dim=0)
         else:
             # TODO: port to PyTorch
             view_tsdf_weight = np.zeros((len(view_idxs),), dtype=np.float32)
@@ -1143,7 +1217,8 @@ if __name__ == '__main__':
 
     gamma_softplus_alpha = torch.tensor(2, dtype=torch.float32)
 
-    laplacian_kernel = torch.tensor(cv2.Laplacian(np.pad([[1]], 1).astype(np.float32), ddepth=cv2.CV_32F, borderType=cv2.BORDER_CONSTANT), dtype=torch.float32)[None, None, :, :]
+    laplacian_kernel_2d = torch.tensor(cv2.Laplacian(np.pad([[1]], 1).astype(np.float32), ddepth=cv2.CV_32F, borderType=cv2.BORDER_CONSTANT), dtype=torch.float32)[None, None, :, :]
+    laplacian_kernel_1d = torch.tensor([1, -2, 1], dtype=torch.float32)[None, None, :]
 
     model_spring_depths = torch.zeros((frame_count,) + depth_img_shape, dtype=torch.float32)
 
@@ -1159,10 +1234,33 @@ if __name__ == '__main__':
         depth_err_losses = gamma_softplus(depth_err, threshold=threshold, alpha=gamma_softplus_alpha, relative_outer_gradient=0.01)
         #depth_err_losses = 1 - 1 / torch.sqrt(1 + torch.pow(depth_err * 3.0 / threshold, 2))
 
-        # torch.nn.functional.pad() pad parameter is specified as left, right pairs in from the last dimension to the first dimension
-        # for constant padding, or to the second dimension for circular, replicate and reflection padding
-        depth_laplacian = torch.nn.functional.conv2d(torch.nn.functional.pad(model_depths, (1, 1, 1, 1), mode='replicate')[:, None, :, :],
-                                                     laplacian_kernel)
+        # torch.nn.functional.pad(mode='replicate') is non-deterministic.
+        # This can be resolved with torch.use_deterministic_algorithms(True) but not in conjunction with torch.cuda.make_graphed_callables()
+        # as it raises RuntimeError: CUDA error: operation not permitted when stream is capturing
+
+        # Compute 1D Laplacian for border pixels instead.
+
+        # Either of the following may be required if torch.nn.functional.conv2d() produces non-deterministic results:
+        #   torch.backends.cudnn.deterministic = True
+        #   with torch.backends.cudnn.flags(enabled=True, deterministic=True):
+        if False:
+            # torch.nn.functional.pad() pad parameter is specified as left, right pairs in from the last dimension to the first dimension
+            # for constant padding, or to the second dimension for circular, replicate and reflection padding
+            depth_laplacian = torch.nn.functional.conv2d(torch.nn.functional.pad(model_depths, (1, 1, 1, 1), mode='replicate')[:, None, :, :],
+                                                         laplacian_kernel_2d, padding='valid')
+        else:
+            if True:
+                depth_laplacian_2d = torch.nn.functional.conv2d(model_depths[:, None, :, :], laplacian_kernel_2d, padding='valid')
+            else:
+                depth_laplacian_2d = (model_depths[:, 2:, 1:-1] + model_depths[:, :-2, 1:-1]
+                                      + model_depths[:, 1:-1, 2:] + model_depths[:, 1:-1, :-2]
+                                      - 4 * model_depths[:, 1:-1, 1:-1])
+            depth_laplacian_borders = [torch.nn.functional.conv1d(model_depths[:, :1, :], laplacian_kernel_1d, padding='valid'),
+                                       torch.nn.functional.conv1d(model_depths[:, -1:, :], laplacian_kernel_1d, padding='valid'),
+                                       torch.nn.functional.conv1d(model_depths[:, :, :1].transpose(1, 2), laplacian_kernel_1d, padding='valid'),
+                                       torch.nn.functional.conv1d(model_depths[:, :, -1:].transpose(1, 2), laplacian_kernel_1d, padding='valid')]
+            depth_laplacian = torch.cat([depth_laplacian_borders.flatten() for depth_laplacian_borders in depth_laplacian_borders]
+                                        + [depth_laplacian_2d.flatten()])
 
         return (torch.sum(depth_err_losses * depth_kernel_weights)
                 + 0.5 * torch.mean(torch.pow(depth_laplacian, 2)) * frame_count

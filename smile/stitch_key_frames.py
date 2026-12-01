@@ -19,6 +19,7 @@ import pathlib
 import shutil
 import pickle
 import collections
+import threading
 import concurrent.futures
 
 import numpy as np
@@ -69,6 +70,7 @@ def print(*args, **kwargs):
 if __name__ == '__main__':
 
     torch.set_default_device(torch.device('cuda' if torch.cuda.is_available() else 'cpu'))
+    cv2_thread_lock = threading.Lock()
 
     parser = argparse.ArgumentParser()
     parser.add_argument('--working_subdir')
@@ -1284,7 +1286,7 @@ if __name__ == '__main__':
                 triangulated_normal_weights = 0.5 * (1 - scipy.special.erf((perspective_distortion - 0.6) / 0.1))
                 triangulated_normal_weights[normal_ray_alignment >= 0] = 0
 
-                return (current_camera_extrinsic, current_triangulated_idxs, current_triangulated_idxs_to_image_idxs,
+                return (current_triangulated_idxs, current_triangulated_idxs_to_image_idxs,
                         triangulated_normal_weights)
 
             def calc_common_view_frustum(current_frame_idx, cross_frame_idx):
@@ -1294,6 +1296,7 @@ if __name__ == '__main__':
 
                 #cross_motion_blur = np.max([key_frame_motion_blurs[idx] for idx in [cross_frame_idx, current_frame_idx]])
 
+                current_camera_extrinsic = key_frame_camera_extrinsics[current_frame_idx]
                 cross_camera_extrinsic = key_frame_camera_extrinsics[cross_frame_idx]
 
                 ref_img, ref_gray = key_frame_images[cross_frame_idx]
@@ -1638,7 +1641,7 @@ if __name__ == '__main__':
                     return print_output,
 
                 return (print_output,
-                        cross_camera_extrinsic, ref_img, ref_gray, ref_img_mask, cross_image_points, cross_triangulated_idxs_to_image_idxs,
+                        ref_img, ref_gray, ref_img_mask, cross_image_points, cross_triangulated_idxs_to_image_idxs,
                         cross_unmatched_triangulated_idxs, cross_triangulated_image_points, cross_unmatched_triangulated_image_points,
                         current_triangulated_image_points,
                         R1, R2, P1, P2, img_size_trim, rect_proximity,
@@ -1662,8 +1665,7 @@ if __name__ == '__main__':
             # Stitch the triangulated point if the modal cluster has a small enough variance and its centroid is close enough
             # to the projected location of the triangulated point in the current frame.
 
-            (current_camera_extrinsic,
-             current_triangulated_idxs, current_triangulated_idxs_to_image_idxs,
+            (current_triangulated_idxs, current_triangulated_idxs_to_image_idxs,
              triangulated_normal_weights) = bundle_adjustment(model_rvecs, model_tvecs,
                                                               model_triangulated_points,
                                                               graphed_projection_error_loss_fn)
@@ -1686,7 +1688,7 @@ if __name__ == '__main__':
                 print_output.extend(sub_print_output)
                 if len(result) == 0:
                     return print_output,
-                (cross_camera_extrinsic, ref_img, ref_gray, ref_img_mask, cross_image_points, cross_triangulated_idxs_to_image_idxs,
+                (ref_img, ref_gray, ref_img_mask, cross_image_points, cross_triangulated_idxs_to_image_idxs,
                  cross_unmatched_triangulated_idxs, cross_triangulated_image_points, cross_unmatched_triangulated_image_points,
                  current_triangulated_image_points,
                  R1, R2, P1, P2, img_size_trim, rect_proximity,
@@ -1714,6 +1716,9 @@ if __name__ == '__main__':
                 # TODO: Run regression in both cross and current frames of reference, then filter by the intersection of inliers
                 # TODO: change cv2.remap to use cv2.INTER_AREA where downsampling, e.g. for disparity, but actually cv2.INTER_AREA is
                 #       not supported by cv2.remap anyway, so should be manually filtering first
+
+                current_camera_extrinsic = key_frame_camera_extrinsics[current_frame_idx]
+                cross_camera_extrinsic = key_frame_camera_extrinsics[cross_frame_idx]
 
                 camera_transform = current_camera_extrinsic @ np.linalg.inv(cross_camera_extrinsic)
                 R = camera_transform[:3, :3]
@@ -2318,8 +2323,7 @@ if __name__ == '__main__':
             warp_model_image_points[~torch.isfinite(warp_model_image_points)] = 0
             warp_model_image_points_weights.copy_(torch.tensor(np.pad(warp_image_points_weights[:, :, bundle_triangulated_point_idxs], pad_width=pad_width), dtype=torch.float32))
 
-            (current_camera_extrinsic,
-             current_triangulated_idxs, current_triangulated_idxs_to_image_idxs,
+            (current_triangulated_idxs, current_triangulated_idxs_to_image_idxs,
              triangulated_normal_weights) = bundle_adjustment(warp_model_rvecs, warp_model_tvecs,
                                                               warp_model_triangulated_points,
                                                               graphed_warp_projection_error_loss_fn)
@@ -2336,7 +2340,7 @@ if __name__ == '__main__':
                 print_output.extend(sub_print_output)
                 if len(result) == 0:
                     return print_output,
-                (cross_camera_extrinsic, ref_img, ref_gray, ref_img_mask, cross_image_points, cross_triangulated_idxs_to_image_idxs,
+                (ref_img, ref_gray, ref_img_mask, cross_image_points, cross_triangulated_idxs_to_image_idxs,
                  cross_unmatched_triangulated_idxs, cross_triangulated_image_points, cross_unmatched_triangulated_image_points,
                  current_triangulated_image_points,
                  R1, R2, P1, P2, img_size_trim, rect_proximity,
@@ -2344,6 +2348,11 @@ if __name__ == '__main__':
                  common_view_frustum_sample_points_weights,
                  common_view_frustum_inlier_mask,
                  disparity_map_zoom, fxy, cy, cx1, cx2, dx12s, newImageSize, disparity_spread) = result
+
+                current_camera_extrinsic = key_frame_camera_extrinsics[current_frame_idx]
+                cross_camera_extrinsic = key_frame_camera_extrinsics[cross_frame_idx]
+
+                camera_transform = current_camera_extrinsic @ np.linalg.inv(cross_camera_extrinsic)
 
                 # StereoSGBM requires num_disparities to be a multiple of 16.
                 if True:
@@ -2535,6 +2544,8 @@ if __name__ == '__main__':
                 else:
                     right_matcher = cv2.StereoSGBM_create(minDisparity=right_matcher_min_disparity, **matcher_params)
 
+                # StereoSGBM bound validation https://github.com/opencv/opencv/pull/27305 (included in 4.12.0)
+                assert ref_img_normed_rect_padded.shape[1] - (min_disparity + num_disparities) > block_size // 2
                 left_disparity = left_matcher.compute(ref_img_normed_rect_padded, img_normed_rect_padded)
                 right_disparity = right_matcher.compute(img_normed_rect_padded, ref_img_normed_rect_padded)
 
@@ -2610,9 +2621,15 @@ if __name__ == '__main__':
                 # DepthDiscontinuityRadius is a parameter used in confidence computation. It defines the size of
                 # low-confidence regions around depth discontinuities.
                 wls_filter.setDepthDiscontinuityRadius(0)
-                # right_view does not appear to be used by the WLS filter (the results are the same either with or without)
-                filtered_disparity = wls_filter.filter(disparity_map_left=left_disparity_wls, left_view=ref_img_rect_padded,
-                                                       disparity_map_right=right_disparity_wls)
+                with cv2_thread_lock:
+                    # DisparityWLSFilter can produce non-deterministic tiny rounding variations in its output, potentially due to
+                    # non-associative floating-point additions in the parallelised implementation of FastGlobalSmootherFilter.
+                    # Disable threading optimisations to run sequentially for reproducible results.
+                    cv2.setNumThreads(1)
+                    # right_view does not appear to be used by the WLS filter (the results are the same either with or without)
+                    filtered_disparity = wls_filter.filter(disparity_map_left=left_disparity_wls, left_view=ref_img_rect_padded,
+                                                           disparity_map_right=right_disparity_wls)
+                    cv2.setNumThreads(-1)
                 confidence_map = wls_filter.getConfidenceMap()[:, left_right_slice] / 255
 
                 left_disparity = left_disparity[:, left_right_slice].astype(np.float32) / 16.0
@@ -2895,19 +2912,23 @@ if __name__ == '__main__':
                 cross_unmatched_triangulated_confidence = interp((cross_unmatched_triangulated_image_points[:, 1],
                                                                   cross_unmatched_triangulated_image_points[:, 0])) * triangulated_normal_weights[cross_unmatched_triangulated_idxs]
 
+                cross_retrace_triangulated_candidates = {}
+                for triangulated_idx, current_image_point, confidence in zip(cross_unmatched_triangulated_idxs,
+                                                                             cross_unmatched_triangulated_current_image_points,
+                                                                             cross_unmatched_triangulated_confidence):
+                    record = np.array([confidence, current_image_point.real, current_image_point.imag])
+                    if np.all(np.isfinite(record)):
+                        cross_retrace_triangulated_candidates[triangulated_idx] = record
+
                 if exec_mode == 'debug_key_frame' and current_frame_idx == debug_key_frame_idx:
                     # Map the current frame image onto the cross frame
                     uvs12_gray = cv2.remap(np.array(gray), cross_flow, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=border_value)
 
-                    cross_triangulated_idxs = [triangulated_idx
-                                               for triangulated_idx, current_image_point, confidence in zip(cross_unmatched_triangulated_idxs,
-                                                                                                            cross_unmatched_triangulated_current_image_points,
-                                                                                                            cross_unmatched_triangulated_confidence)
-                                               if np.all(np.isfinite(np.array([confidence, current_image_point.real, current_image_point.imag])))
-                                               and triangulated_idx in cross_triangulated_idxs_to_image_idxs]
+                    cross_triangulated_idxs = [triangulated_idx for triangulated_idx in cross_retrace_triangulated_candidates
+                                               if triangulated_idx in cross_triangulated_idxs_to_image_idxs]
                     cross_retrace_triangulated_candidates_image_idxs = [cross_triangulated_idxs_to_image_idxs[triangulated_idx]
                                                                         for triangulated_idx in cross_triangulated_idxs]
-                    current_retrace_triangulated_candidate_records = np.array([retrace_triangulated_candidates[triangulated_idx][cross_frame_idx]
+                    current_retrace_triangulated_candidate_records = np.array([cross_retrace_triangulated_candidates[triangulated_idx]
                                                                                for triangulated_idx in cross_triangulated_idxs]).reshape((-1, 3))
 
                     current_projected_points = camera_matrix @ stitched_triangulated_points[cross_triangulated_idxs, :3].T
@@ -2973,9 +2994,7 @@ if __name__ == '__main__':
                     stash_fig_page()
 
                 return (print_output,
-                        cross_unmatched_triangulated_idxs,
-                        cross_unmatched_triangulated_current_image_points,
-                        cross_unmatched_triangulated_confidence,
+                        cross_retrace_triangulated_candidates,
                         img_size_trim, rect_proximity,
                         min_disparity, max_disparity, num_disparities,
                         uvs12_confidence_map, uvs12_filtered_confidence_map,
@@ -2989,20 +3008,14 @@ if __name__ == '__main__':
                     for args, kwargs in print_output:
                         print(*args, **kwargs)
                     if len(result) > 0:
-                        (cross_unmatched_triangulated_idxs,
-                         cross_unmatched_triangulated_current_image_points,
-                         cross_unmatched_triangulated_confidence,
+                        (cross_retrace_triangulated_candidates,
                          img_size_trim, rect_proximity,
                          min_disparity, max_disparity, num_disparities,
                          uvs12_confidence_map, uvs12_filtered_confidence_map,
                          cross_triangulated_image_points) = result
 
-                        for triangulated_idx, current_image_point, confidence in zip(cross_unmatched_triangulated_idxs,
-                                                                                     cross_unmatched_triangulated_current_image_points,
-                                                                                     cross_unmatched_triangulated_confidence):
-                            record = np.array([confidence, current_image_point.real, current_image_point.imag])
-                            if np.all(np.isfinite(record)):
-                                retrace_triangulated_candidates[triangulated_idx][cross_frame_idx] = record
+                        for triangulated_idx, record in cross_retrace_triangulated_candidates.items():
+                            retrace_triangulated_candidates[triangulated_idx][cross_frame_idx] = record
 
                         cross_stitch_disparity_confidence_maps[(cross_frame_idx, current_frame_idx)] = (img_size_trim, rect_proximity,
                                                                                                         min_disparity, max_disparity, num_disparities,
@@ -3026,20 +3039,14 @@ if __name__ == '__main__':
                         for args, kwargs in print_output:
                             print(*args, **kwargs)
                         if len(result) > 0:
-                            (cross_unmatched_triangulated_idxs,
-                             cross_unmatched_triangulated_current_image_points,
-                             cross_unmatched_triangulated_confidence,
+                            (cross_retrace_triangulated_candidates,
                              img_size_trim, rect_proximity,
                              min_disparity, max_disparity, num_disparities,
                              uvs12_confidence_map, uvs12_filtered_confidence_map,
                              cross_triangulated_image_points) = result
 
-                            for triangulated_idx, current_image_point, confidence in zip(cross_unmatched_triangulated_idxs,
-                                                                                         cross_unmatched_triangulated_current_image_points,
-                                                                                         cross_unmatched_triangulated_confidence):
-                                record = np.array([confidence, current_image_point.real, current_image_point.imag])
-                                if np.all(np.isfinite(record)):
-                                    retrace_triangulated_candidates[triangulated_idx][cross_frame_idx] = record
+                            for triangulated_idx, record in cross_retrace_triangulated_candidates.items():
+                                retrace_triangulated_candidates[triangulated_idx][cross_frame_idx] = record
 
                             cross_stitch_disparity_confidence_maps[(cross_frame_idx, current_frame_idx)] = (img_size_trim, rect_proximity,
                                                                                                             min_disparity, max_disparity, num_disparities,

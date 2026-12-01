@@ -20,6 +20,7 @@ import shelve
 import fractions
 import collections
 import itertools
+import threading
 import concurrent.futures
 
 import numpy as np
@@ -52,6 +53,8 @@ from pipeline_server import start_pipeline_server, post_to_pipeline_server, get_
 
 
 if __name__ == '__main__':
+
+    cv2_thread_lock = threading.Lock()
 
     parser = argparse.ArgumentParser()
     parser.add_argument('--working_subdir')
@@ -718,6 +721,8 @@ if __name__ == '__main__':
         else:
             right_matcher = cv2.StereoSGBM_create(minDisparity=right_matcher_min_disparity, **matcher_params)
 
+        # StereoSGBM bound validation https://github.com/opencv/opencv/pull/27305 (included in 4.12.0)
+        assert ref_img_normed_rect_padded.shape[1] - (min_disparity + num_disparities) > block_size // 2
         left_disparity = left_matcher.compute(ref_img_normed_rect_padded, img_normed_rect_padded)
         right_disparity = right_matcher.compute(img_normed_rect_padded, ref_img_normed_rect_padded)
 
@@ -793,9 +798,15 @@ if __name__ == '__main__':
         # DepthDiscontinuityRadius is a parameter used in confidence computation. It defines the size of
         # low-confidence regions around depth discontinuities.
         wls_filter.setDepthDiscontinuityRadius(0)
-        # right_view does not appear to be used by the WLS filter (the results are the same either with or without)
-        filtered_disparity = wls_filter.filter(disparity_map_left=left_disparity_wls, left_view=ref_img_rect_padded,
-                                               disparity_map_right=right_disparity_wls)
+        with cv2_thread_lock:
+            # DisparityWLSFilter can produce non-deterministic tiny rounding variations in its output, potentially due to
+            # non-associative floating-point additions in the parallelised implementation of FastGlobalSmootherFilter.
+            # Disable threading optimisations to run sequentially for reproducible results.
+            cv2.setNumThreads(1)
+            # right_view does not appear to be used by the WLS filter (the results are the same either with or without)
+            filtered_disparity = wls_filter.filter(disparity_map_left=left_disparity_wls, left_view=ref_img_rect_padded,
+                                                   disparity_map_right=right_disparity_wls)
+            cv2.setNumThreads(-1)
         confidence_map = wls_filter.getConfidenceMap()[:, left_right_slice] / 255
 
         left_disparity = left_disparity[:, left_right_slice].astype(np.float32) / 16.0
