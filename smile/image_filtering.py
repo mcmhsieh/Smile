@@ -95,6 +95,15 @@ def calc_image_point_weights(filtered_img):
     secondary_eig_weights = (cv2.GaussianBlur(secondary_eig_weights, ksize, sigmaX=0, sigmaY=0, borderType=cv2.BORDER_CONSTANT)
                              / cv2.GaussianBlur(np.ones_like(secondary_eig_weights), ksize, sigmaX=0, sigmaY=0, borderType=cv2.BORDER_CONSTANT))
 
+    gray = rgb_to_gray(filtered_img, dtype=np.float32)
+    ksize = (51, 51)
+    gray_lp = (cv2.GaussianBlur(gray, ksize, sigmaX=0, sigmaY=0, borderType=cv2.BORDER_CONSTANT)
+               / cv2.GaussianBlur(np.ones(gray.shape, dtype=np.float32), ksize, sigmaX=0, sigmaY=0, borderType=cv2.BORDER_CONSTANT))
+
+    gray_weight = scipy.special.expit((gray_lp - 64.0) * 4.5 / 64.0)
+    primary_eig_weights *= gray_weight
+    secondary_eig_weights *= gray_weight
+
     #eig_vals_magn = np.linalg.norm(eig_vals, axis=-1)
 
     """

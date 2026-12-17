@@ -1,10 +1,8 @@
 [tool.poetry]
-name = "Smile"
+name = "smile"
 version = "0.0.1"
-description = "Utility to automatically stitch sequences of intraoral images from a low cost dental camera into a synthetic panoramic view"
-authors = ["Mark Hsieh <304629098+mcmhsieh@users.noreply.github.com>"]
-license = "MIT"
-readme = "README.md"
+description = ""
+authors = []
 
 [tool.poetry.dependencies]
 python = "^3.11"
@@ -25,6 +23,8 @@ scikit-image = "^0.24.0"
 shapely = "^2.0.5"
 rsatoolbox = "0.2.0"
 trimesh = "^4.12.2"
+dask = "^2026.11.0"
+distributed = "^2026.11.0"
 
 [[tool.poetry.source]]
 name = "pytorch_cuda"

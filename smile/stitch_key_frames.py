@@ -51,11 +51,12 @@ if not spyder_ide:
     if hasattr(IPython.get_ipython(), 'run_line_magic'):
         IPython.get_ipython().run_line_magic('matplotlib', 'qt')
 
+from cameras import geometric_intrinsic
 from image_filtering import img_to_normed_gray, nan_gaussian_filter, normalise_img_intensities, calc_image_point_weights
 from weighting_functions import cauchy, gamma_softplus
 from fig_paging import setup_new_fig_page, stash_fig_page
 
-from pipeline_server import start_pipeline_server, post_to_pipeline_server, get_queue_from_pipeline_server
+from pipeline_server import start_pipeline_server, post_to_pipeline_server, get_queue_from_pipeline_server, get_cluster_scheduler_client
 
 
 """
@@ -92,8 +93,8 @@ if __name__ == '__main__':
     if exec_mode == 'all_key_frames' and output_dirpath.exists():
         shutil.rmtree(output_dirpath)
 
+    start_pipeline_server()
     if exec_mode in ['all_key_frames', 'next_key_frame']:
-        start_pipeline_server()
         post_to_pipeline_server((f'{working_subdir} / {output_dirpath.name}', 'waiting'))
         while True:
             pipeline_queue = get_queue_from_pipeline_server()
@@ -1115,7 +1116,7 @@ if __name__ == '__main__':
                 lr = 0.005
                 num_steps = 3000
                 convergence_criterion = {'rtol': 1e-4, 'window_size': 100, 'min_num_steps': 300}
-                optimiser = torch.optim.Adam([model_rvecs, model_tvecs, model_triangulated_points], lr=lr, fused=True)
+                optimiser = torch.optim.Adam([model_rvecs, model_tvecs, model_triangulated_points], lr=lr, fused=torch.get_default_device().type=='cuda')
                 lr_lambda = lambda epoch: (np.sin(min((epoch + 1) / convergence_criterion['min_num_steps'], 0.5) * np.pi)
                                            * np.power(0.1, max(epoch - 0.5 * convergence_criterion['min_num_steps'], 0) / num_steps))
                 scheduler = torch.optim.lr_scheduler.LambdaLR(optimiser, lr_lambda=lr_lambda)
@@ -1579,7 +1580,7 @@ if __name__ == '__main__':
                 tb2 = (np.min(uvs2[1, :]), np.max(uvs2[1, :]))
 
                 img_height = int(np.ceil(max(tb1[1], tb2[1]) - min(tb1[0], tb2[0])))
-                cy = 0.5 * (img_height - 1) - np.mean(tb2 + tb2)
+                cy = 0.5 * (img_height - 1) - np.mean(tb1 + tb2)
 
                 # Enclose each camera projection of the common view frustum in each horizontal image axis
                 lr1 = (np.min(uvs1[0, :]), np.max(uvs1[0, :]))
@@ -2916,7 +2917,7 @@ if __name__ == '__main__':
                 for triangulated_idx, current_image_point, confidence in zip(cross_unmatched_triangulated_idxs,
                                                                              cross_unmatched_triangulated_current_image_points,
                                                                              cross_unmatched_triangulated_confidence):
-                    record = np.array([confidence, current_image_point.real, current_image_point.imag])
+                    record = np.array([confidence, current_image_point.real, current_image_point.imag], dtype=np.float32)
                     if np.all(np.isfinite(record)):
                         cross_retrace_triangulated_candidates[triangulated_idx] = record
 
@@ -3053,92 +3054,140 @@ if __name__ == '__main__':
                                                                                                             uvs12_confidence_map, uvs12_filtered_confidence_map,
                                                                                                             cross_triangulated_image_points)
 
+            print('len(retrace_triangulated_candidates)', len(retrace_triangulated_candidates))
+
             # Select retraced triangulated points
             retrace_triangulated_main_clusters = []
             retraced_triangulated_idxs = []
             retraced_triangulated_points = []
             current_projected_points = camera_matrix @ stitched_triangulated_points[:, :3].T
             current_projected_points = current_projected_points[:2, :] / current_projected_points[2, :]
-            for triangulated_idx, cross_candidates in retrace_triangulated_candidates.items():
-                candidates = np.array(list(cross_candidates.values()))
-                candidates = candidates[candidates[:, 0] >= 1e-3]
-                #threshold = min(0.5 * (1 + motion_blur), 2.0)
-                #threshold = 50.0
-                #candidates = candidates[np.linalg.norm(candidates[:, 1:] - current_projected_points[:, triangulated_idx], axis=1) < threshold, :]
-                weights = candidates[:, :1]
-                if candidates.shape[0] >= 2:
-                    # TODO: determine if there is a better way of unifying/clustering the collection of candidates into a single retraced point
-                    # Cluster the candidate points, and take the heaviest weighted cluster if it is either the only cluster or
-                    # it is over twice as heavy as the next heaviest cluster.
-                    # The default affinity metric uses the negative squared euclidean distance between points.
-                    # Points with larger values of preferences are more likely to be chosen as exemplars.
-                    # The number of exemplars / clusters is influenced by the input preferences value.
-                    # Preference values close to the minimum possible similarity produces fewer classes,
-                    # while values close to or larger than the maximum possible similarity produces many classes.
-                    af_preference = -np.power(15 + 85 * (1 - candidates[:, 0]), 2)
-                    # Affinity Propagation occasionally converges to an incorrect set of clusters.
-                    # Execute fitting with different random states to derive a modal result.
-                    af_clusters = collections.Counter()
-                    af_consensus_found = False
-                    for iter_idx in range(10):
-                        with warnings.catch_warnings(record=True) as ws:
-                            af = sklearn.cluster.AffinityPropagation(damping=0.5, convergence_iter=15,
-                                                                     preference=af_preference, random_state=iter_idx).fit(candidates[:, 1:])
-                            for w in ws:
-                                # This warning is raised if all the candidates are equispaced and the preferences are all equal
-                                # However, the returned labels appear to be as expected, e.g.
-                                #   In: sklearn.cluster.AffinityPropagation(preference=[-1, -1], random_state=0).fit([[0], [0]]).labels_
-                                #   Out: array([0, 0])
-                                #   In: sklearn.cluster.AffinityPropagation(preference=[-1, -1], random_state=0).fit([[0], [1.1]]).labels_
-                                #   Out: array([0, 1])
-                                if (issubclass(w.category, UserWarning)
-                                    and w.message.args == ('All samples have mutually equal similarities. Returning arbitrary cluster center(s).',)):
-                                    continue
-                                if (issubclass(w.category, sklearn.exceptions.ConvergenceWarning)
-                                    and w.message.args == ('Affinity propagation did not converge, this model may return degenerate cluster centers and labels.',)):
-                                    continue
-                                if (issubclass(w.category, sklearn.exceptions.ConvergenceWarning)
-                                    and w.message.args == ('Affinity propagation did not converge and this model will not have any cluster centers.',)):
-                                    continue
-                                raise w.message
-                        if len(af.cluster_centers_indices_) > 0:
-                            label_sets = frozenset(frozenset(np.where(af.labels_ == label)[0]) for label in np.unique(af.labels_))
-                            af_clusters.update([label_sets])
-                            most_common_af_clusters = af_clusters.most_common()
-                            if ((len(most_common_af_clusters) == 1 and most_common_af_clusters[0][1] > 2)
-                                or (len(most_common_af_clusters) > 1 and most_common_af_clusters[0][1] > 2 * most_common_af_clusters[1][1])):
-                                af_consensus_found = True
-                                break
 
-                    if af_consensus_found:
-                        cluster_sets, _ = af_clusters.most_common()[0]
-                        cluster_sets = [np.array(list(cluster_set)) for cluster_set in cluster_sets]
-                        cluster_weights = np.array([np.sum(weights[cluster_idxs]) for cluster_idxs in cluster_sets])
-                        sort_idxs = np.argsort(cluster_weights)[::-1]
-                        sorted_cluster_weights = cluster_weights[sort_idxs]
-                        if (len(sorted_cluster_weights) > 0 and sorted_cluster_weights[0] > 1.5
-                            and (len(sorted_cluster_weights) == 1 or sorted_cluster_weights[0] > 2 * sorted_cluster_weights[1])):
-                            cluster_idxs = cluster_sets[sort_idxs[0]]
-                            cluster_points = candidates[cluster_idxs, 1:]
-                            weights = weights[cluster_idxs, :]
-                            normed_weights = weights / np.sum(weights)
-                            weighted_retraced_point_mean = np.sum(cluster_points * normed_weights, axis=0)
-                            # Variance of mean(X) calculated for N samples of random variable X = var(X) / N
-                            weighted_retraced_point_mean_std = np.sqrt(np.sum(np.power(np.linalg.norm(cluster_points - weighted_retraced_point_mean), 2) * normed_weights)
-                                                                       / np.sum(weights))
-                            retrace_triangulated_main_clusters.append((weighted_retraced_point_mean,
-                                                                       current_projected_points[:, triangulated_idx],
-                                                                       weighted_retraced_point_mean_std,
-                                                                       sorted_cluster_weights,
-                                                                       len(candidates)))
-                            if (np.linalg.norm(weighted_retraced_point_mean - current_projected_points[:, triangulated_idx]) < 100.0
-                                and weighted_retraced_point_mean_std < 15.0):
-                                retraced_triangulated_idxs.append(triangulated_idx)
-                                retraced_triangulated_points.append(weighted_retraced_point_mean)
+            def cluster_retrace_candidates(retrace_triangulated_candidates_chunk):
+                chunk_records, chunk_records_idxs = retrace_triangulated_candidates_chunk
+                record_end_idxs = np.cumsum(chunk_records_idxs[:, 1])
+                record_start_idxs = np.insert(record_end_idxs[:-1], 0, 0)
+                clustered_retrace_candidates = {}
+                for triangulated_idx, record_start_idx, record_end_idx in zip(chunk_records_idxs[:, 0], record_start_idxs, record_end_idxs):
+                    candidates = chunk_records[record_start_idx:record_end_idx, :]
+                    candidates = candidates[candidates[:, 0] >= 1e-3]
+                    #threshold = min(0.5 * (1 + motion_blur), 2.0)
+                    #threshold = 50.0
+                    #candidates = candidates[np.linalg.norm(candidates[:, 1:] - current_projected_points[:, triangulated_idx], axis=1) < threshold, :]
+                    weights = candidates[:, :1]
+                    if candidates.shape[0] >= 2:
+                        # TODO: determine if there is a better way of unifying/clustering the collection of candidates into a single retraced point
+                        # Cluster the candidate points, and take the heaviest weighted cluster if it is either the only cluster or
+                        # it is over twice as heavy as the next heaviest cluster.
+                        # The default affinity metric uses the negative squared euclidean distance between points.
+                        # Points with larger values of preferences are more likely to be chosen as exemplars.
+                        # The number of exemplars / clusters is influenced by the input preferences value.
+                        # Preference values close to the minimum possible similarity produces fewer classes,
+                        # while values close to or larger than the maximum possible similarity produces many classes.
+                        af_preference = -np.power(15 + 85 * (1 - candidates[:, 0]), 2)
+                        # Affinity Propagation occasionally converges to an incorrect set of clusters.
+                        # Execute fitting with different random states to derive a modal result.
+                        af_clusters = collections.Counter()
+                        af_consensus_found = False
+                        for iter_idx in range(10):
+                            with warnings.catch_warnings(record=True) as ws:
+                                af = sklearn.cluster.AffinityPropagation(damping=0.5, convergence_iter=15,
+                                                                         preference=af_preference, random_state=iter_idx).fit(candidates[:, 1:])
+                                for w in ws:
+                                    # This warning is raised if all the candidates are equispaced and the preferences are all equal
+                                    # However, the returned labels appear to be as expected, e.g.
+                                    #   In: sklearn.cluster.AffinityPropagation(preference=[-1, -1], random_state=0).fit([[0], [0]]).labels_
+                                    #   Out: array([0, 0])
+                                    #   In: sklearn.cluster.AffinityPropagation(preference=[-1, -1], random_state=0).fit([[0], [1.1]]).labels_
+                                    #   Out: array([0, 1])
+                                    if (issubclass(w.category, UserWarning)
+                                        and w.message.args == ('All samples have mutually equal similarities. Returning arbitrary cluster center(s).',)):
+                                        continue
+                                    if (issubclass(w.category, sklearn.exceptions.ConvergenceWarning)
+                                        and w.message.args == ('Affinity propagation did not converge, this model may return degenerate cluster centers and labels.',)):
+                                        continue
+                                    if (issubclass(w.category, sklearn.exceptions.ConvergenceWarning)
+                                        and w.message.args == ('Affinity propagation did not converge and this model will not have any cluster centers.',)):
+                                        continue
+                                    raise w.message
+                            if len(af.cluster_centers_indices_) > 0:
+                                label_sets = frozenset(frozenset(np.where(af.labels_ == label)[0]) for label in np.unique(af.labels_))
+                                af_clusters.update([label_sets])
+                                most_common_af_clusters = af_clusters.most_common()
+                                if ((len(most_common_af_clusters) == 1 and most_common_af_clusters[0][1] > 2)
+                                    or (len(most_common_af_clusters) > 1 and most_common_af_clusters[0][1] > 2 * most_common_af_clusters[1][1])):
+                                    af_consensus_found = True
+                                    break
+
+                        if af_consensus_found:
+                            cluster_sets, _ = af_clusters.most_common()[0]
+                            cluster_sets = [np.array(list(cluster_set)) for cluster_set in cluster_sets]
+                            cluster_weights = np.array([np.sum(weights[cluster_idxs]) for cluster_idxs in cluster_sets], dtype=np.float32)
+                            sort_idxs = np.argsort(cluster_weights)[::-1]
+                            sorted_cluster_weights = cluster_weights[sort_idxs]
+                            if (len(sorted_cluster_weights) > 0 and sorted_cluster_weights[0] > 1.5
+                                and (len(sorted_cluster_weights) == 1 or sorted_cluster_weights[0] > 2 * sorted_cluster_weights[1])):
+                                cluster_idxs = cluster_sets[sort_idxs[0]]
+                                cluster_points = candidates[cluster_idxs, 1:]
+                                weights = weights[cluster_idxs, :]
+                                normed_weights = weights / np.sum(weights)
+                                weighted_retraced_point_mean = np.sum(cluster_points * normed_weights, axis=0)
+                                # Variance of mean(X) calculated for N samples of random variable X = var(X) / N
+                                weighted_retraced_point_mean_std = np.sqrt(np.sum(np.power(np.linalg.norm(cluster_points - weighted_retraced_point_mean), 2) * normed_weights)
+                                                                           / np.sum(weights))
+                                clustered_retrace_candidates[triangulated_idx] = (weighted_retraced_point_mean,
+                                                                                  weighted_retraced_point_mean_std,
+                                                                                  sorted_cluster_weights,
+                                                                                  len(candidates))
+
+                return clustered_retrace_candidates
+
+            with get_cluster_scheduler_client() as cluster_scheduler_client:
+                #print('cluster_scheduler_client', cluster_scheduler_client)
+                cluster_threads = cluster_scheduler_client.scheduler_info()['total_threads']
+
+                chunks = []
+                triangulated_idxs = list(retrace_triangulated_candidates)
+                for start_idx in range(cluster_threads):
+                    chunk_triangulated_idxs = triangulated_idxs[start_idx:len(triangulated_idxs):cluster_threads]
+                    if len(chunk_triangulated_idxs) > 0:
+                        chunk_records = []
+                        chunk_records_idxs = []
+                        for triangulated_idx in chunk_triangulated_idxs:
+                            records = retrace_triangulated_candidates[triangulated_idx].values()
+                            chunk_records.extend(records)
+                            chunk_records_idxs.append((triangulated_idx, len(records)))
+                        chunk_records = np.vstack(chunk_records, dtype=np.float32)
+                        chunk_records_idxs = np.array(chunk_records_idxs, dtype=int)
+                        chunks.append((chunk_records, chunk_records_idxs))
+
+                futures = cluster_scheduler_client.map(cluster_retrace_candidates, chunks)
+
+                merged_clustered_retrace_candidates = {}
+                for clustered_retrace_candidates in cluster_scheduler_client.gather(futures):
+                    merged_clustered_retrace_candidates.update(clustered_retrace_candidates)
+
+                for triangulated_idx in retrace_triangulated_candidates:
+                    if triangulated_idx in merged_clustered_retrace_candidates:
+                        (weighted_retraced_point_mean,
+                         weighted_retraced_point_mean_std,
+                         sorted_cluster_weights,
+                         num_candidates) = merged_clustered_retrace_candidates[triangulated_idx]
+
+                        retrace_triangulated_main_clusters.append((weighted_retraced_point_mean,
+                                                                   current_projected_points[:, triangulated_idx],
+                                                                   weighted_retraced_point_mean_std,
+                                                                   sorted_cluster_weights,
+                                                                   num_candidates))
+                        if (np.linalg.norm(weighted_retraced_point_mean - current_projected_points[:, triangulated_idx]) < 100.0
+                            and weighted_retraced_point_mean_std < 15.0):
+                            retraced_triangulated_idxs.append(triangulated_idx)
+                            retraced_triangulated_points.append(weighted_retraced_point_mean)
 
             retraced_triangulated_idxs = np.array(retraced_triangulated_idxs, dtype=int)
             retraced_triangulated_points = np.array(retraced_triangulated_points, dtype=np.float32).reshape((-1, 2))
             print('len(retraced_triangulated_idxs)', len(retraced_triangulated_idxs))
+
 
             # Augment sample points with retraced triangulated points
             xsna, ysna = np.hstack([np.vstack([xsn, ysn]), retraced_triangulated_points.T])
@@ -3433,7 +3482,7 @@ if __name__ == '__main__':
         for prev_camera_extrinsic, camera_extrinsic in zip([None] + key_frame_camera_extrinsics[:-1], key_frame_camera_extrinsics):
             # The extrinsic matrix transforms from world coordinates to camera coordinates
             camera_lines = o3d.geometry.LineSet.create_camera_visualization(view_width_px=image_size[0], view_height_px=image_size[1],
-                                                                            intrinsic=camera_matrix,
+                                                                            intrinsic=geometric_intrinsic(camera_matrix),
                                                                             extrinsic=camera_extrinsic)
             camera_lines.paint_uniform_color([0, 0.5, 1])
             if prev_camera_extrinsic is not None:
@@ -3850,7 +3899,7 @@ if __name__ == '__main__':
         for prev_camera_extrinsic, camera_extrinsic in zip([None] + key_frame_camera_extrinsics[:-1], key_frame_camera_extrinsics):
             # The extrinsic matrix transforms from world coordinates to camera coordinates
             camera_lines = o3d.geometry.LineSet.create_camera_visualization(view_width_px=image_size[0], view_height_px=image_size[1],
-                                                                            intrinsic=camera_matrix,
+                                                                            intrinsic=geometric_intrinsic(camera_matrix),
                                                                             extrinsic=camera_extrinsic)
             camera_lines.paint_uniform_color([0, 0.5, 1])
             if prev_camera_extrinsic is not None:
@@ -3932,7 +3981,7 @@ if __name__ == '__main__':
         for prev_camera_extrinsic, camera_extrinsic in zip([None] + key_frame_camera_extrinsics[:-1], key_frame_camera_extrinsics):
             # The extrinsic matrix transforms from world coordinates to camera coordinates
             camera_lines = o3d.geometry.LineSet.create_camera_visualization(view_width_px=image_size[0], view_height_px=image_size[1],
-                                                                            intrinsic=camera_matrix,
+                                                                            intrinsic=geometric_intrinsic(camera_matrix),
                                                                             extrinsic=camera_extrinsic)
             camera_lines.paint_uniform_color([0, 0.5, 1])
             if prev_camera_extrinsic is not None:
@@ -4159,7 +4208,7 @@ if __name__ == '__main__':
         lr = 0.005
         num_steps = 10000
         convergence_criterion = {'rtol': 1e-4, 'window_size': 500, 'min_num_steps': 1000}
-        optimiser = torch.optim.Adam([model_camera_fxy, model_camera_cxy, model_rvecs, model_tvecs, model_triangulated_points], lr=lr, fused=True)
+        optimiser = torch.optim.Adam([model_camera_fxy, model_camera_cxy, model_rvecs, model_tvecs, model_triangulated_points], lr=lr, fused=torch.get_default_device().type=='cuda')
         lr_lambda = lambda epoch: (np.sin(min((epoch + 1) / convergence_criterion['min_num_steps'], 0.5) * np.pi)
                                    * np.power(0.1, max(epoch - 0.5 * convergence_criterion['min_num_steps'], 0) / num_steps))
         scheduler = torch.optim.lr_scheduler.LambdaLR(optimiser, lr_lambda=lr_lambda)
@@ -4248,18 +4297,18 @@ if __name__ == '__main__':
         bundle_image_points_weights[:, :, bundle_triangulated_point_idxs] = bundle_image_points_weights_numpy
         bundle_image_points_weights_magn = np.linalg.norm(bundle_image_points_weights[:, :2, :], axis=1)
 
-        for frame_idx, (projected_points, image_points, image_points_weights_magn, (img, gray)) in enumerate(zip(bundle_projected_points,
-                                                                                                                 bundle_image_points,
-                                                                                                                 bundle_image_points_weights_magn,
-                                                                                                                 key_frame_images)):
-            image_points_mask = image_points_weights_magn >= 1e-2
-            projected_points = projected_points[:, image_points_mask]
-            image_points = image_points[:, image_points_mask]
-            image_points_weights_magn = image_points_weights_magn[image_points_mask]
-            object_points = model_triangulated_points[:3, image_points_mask]
-            triangulated_rgb = model_triangulated_points[3:, image_points_mask].T
+        if ipython_env:
+            for frame_idx, (projected_points, image_points, image_points_weights_magn, (img, gray)) in enumerate(zip(bundle_projected_points,
+                                                                                                                     bundle_image_points,
+                                                                                                                     bundle_image_points_weights_magn,
+                                                                                                                     key_frame_images)):
+                image_points_mask = image_points_weights_magn >= 1e-2
+                projected_points = projected_points[:, image_points_mask]
+                image_points = image_points[:, image_points_mask]
+                image_points_weights_magn = image_points_weights_magn[image_points_mask]
+                object_points = model_triangulated_points[:3, image_points_mask]
+                triangulated_rgb = model_triangulated_points[3:, image_points_mask].T
 
-            if ipython_env:
                 plt.figure('Optimised projected point correspondences', figsize=(16, 10))
                 setup_new_fig_page()
                 plt.suptitle(f'Frame idx: {frame_idx}')
@@ -4460,7 +4509,7 @@ if __name__ == '__main__':
             for prev_camera_extrinsic, camera_extrinsic in zip([None] + camera_extrinsics[:-1], camera_extrinsics):
                 # The extrinsic matrix transforms from world coordinates to camera coordinates
                 camera_lines = o3d.geometry.LineSet.create_camera_visualization(view_width_px=image_size[0], view_height_px=image_size[1],
-                                                                                intrinsic=camera_intrinsic,
+                                                                                intrinsic=geometric_intrinsic(camera_intrinsic),
                                                                                 extrinsic=camera_extrinsic)
                 camera_lines.paint_uniform_color([0, 0.5, 1])
                 if prev_camera_extrinsic is not None:
@@ -4542,7 +4591,7 @@ if __name__ == '__main__':
 
                     # The extrinsic matrix transforms from world coordinates to camera coordinates
                     camera_lines = o3d.geometry.LineSet.create_camera_visualization(view_width_px=image_size[0], view_height_px=image_size[1],
-                                                                                    intrinsic=camera_intrinsic,
+                                                                                    intrinsic=geometric_intrinsic(camera_intrinsic),
                                                                                     extrinsic=camera_extrinsic)
                     camera_lines.paint_uniform_color([0, 0.5, 1])
                     if prev_camera_extrinsic is not None:

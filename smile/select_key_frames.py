@@ -522,24 +522,24 @@ if __name__ == '__main__':
                     print('motion_blur', motion_blur)
                     current_frame_type = 'key'
 
-                    xyfn_flow = np.full(img.shape[:2] + (2,), fill_value=np.nan, dtype=np.float32)
-                    xyfn_flow[yfp, xfp] = np.vstack([xfn, yfn]).T
-
-                    xsn, ysn = xyfn_flow[ysg, xsg].T
-                    # Mask out a margin around the edge of the image where the flow estimation is less reliable
-                    margin = 5
-                    mask = (np.isfinite(xsn) & np.isfinite(ysn)
-                            & (xsg >= margin) & (xsg < img.shape[1] - margin) & (ysg >= margin) & (ysg < img.shape[0] - margin)
-                            & (xsn >= margin) & (xsn < img.shape[1] - margin) & (ysn >= margin) & (ysn < img.shape[0] - margin))
-                    xsp, ysp, xsn, ysn = xsg[mask], ysg[mask], xsn[mask], ysn[mask]
-
-                    img_warp = cv2.remap(np.array(img).astype(np.float32), xyfn_flow, None, cv2.INTER_LINEAR,
-                                         borderMode=cv2.BORDER_CONSTANT, borderValue=(np.nan, np.nan, np.nan))
-
-                    if len(selected_key_frame_idxs) < 2:
-                        plt.close('Key frame point correspondences')
-
                     if ipython_env:
+                        xyfn_flow = np.full(img.shape[:2] + (2,), fill_value=np.nan, dtype=np.float32)
+                        xyfn_flow[yfp, xfp] = np.vstack([xfn, yfn]).T
+
+                        xsn, ysn = xyfn_flow[ysg, xsg].T
+                        # Mask out a margin around the edge of the image where the flow estimation is less reliable
+                        margin = 5
+                        mask = (np.isfinite(xsn) & np.isfinite(ysn)
+                                & (xsg >= margin) & (xsg < img.shape[1] - margin) & (ysg >= margin) & (ysg < img.shape[0] - margin)
+                                & (xsn >= margin) & (xsn < img.shape[1] - margin) & (ysn >= margin) & (ysn < img.shape[0] - margin))
+                        xsp, ysp, xsn, ysn = xsg[mask], ysg[mask], xsn[mask], ysn[mask]
+
+                        img_warp = cv2.remap(np.array(img).astype(np.float32), xyfn_flow, None, cv2.INTER_LINEAR,
+                                             borderMode=cv2.BORDER_CONSTANT, borderValue=(np.nan, np.nan, np.nan))
+
+                        if len(selected_key_frame_idxs) < 2:
+                            plt.close('Key frame point correspondences')
+
                         fig = plt.figure('Key frame point correspondences', figsize=(16, 10))
                         setup_new_fig_page()
                         plt.suptitle(f'Previous, current frame idxs: {prev_key_frame_idx}, {current_frame_indices_idx}')

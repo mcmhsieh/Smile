@@ -21,14 +21,18 @@ import time
 import collections
 import json
 import requests
+import psutil
 import tkinter as tk
 from tkinter import ttk
+
+import dask.distributed
 
 
 PIPELINE_SERVER_FILEPATH = __file__
 # Note that localhost is slow to resolve
 SERVER_NAME = '127.0.0.1'
 SERVER_PORT = 8081
+SCHEDULER_PORT = 8786
 
 SYS_EXECUTABLE = pathlib.Path(sys.executable)
 # os.name returns which implementation of the os APIs was imported
@@ -119,6 +123,9 @@ def get_queue_from_pipeline_server():
     r = requests.get(f'http://{SERVER_NAME}:{SERVER_PORT}', timeout=10)
     r.raise_for_status()
     return r.json()
+
+def get_cluster_scheduler_client():
+    return dask.distributed.Client(f'{SERVER_NAME}:{SCHEDULER_PORT}')
 
 class App(tk.Tk):
     def __init__(self, *args, **kwargs):
@@ -221,9 +228,36 @@ if __name__ == '__main__':
                 httpd_thread = threading.Thread(target=httpd_main, args=(httpd,))
                 httpd_thread.start()
                 try:
-                    window.mainloop()
+                    # Without setting dashboard_address=None, the Bokeh diagnostics server binds to 0.0.0.0
+                    # causing Windows Security to show the Windows Firewall modal dialogue and add inbound
+                    # firewall rules for the Python executable.
+                    # In Windows Powershell:
+                    """
+                    Get-NetTCPConnection -State Listen | Select-Object LocalAddress, LocalPort, OwningProcess
+                    LocalAddress  LocalPort OwningProcess
+                    ------------  --------- -------------
+                    0.0.0.0            8787         25640
+                    127.0.0.1          8786         25640
+                    127.0.0.1          8081         25640
+                    """
+                    # Setting dashboard_address=None, the Bokeh diagnostics server binds to 127.0.0.1 instead
+                    # without triggering Windows Security.
+                    """
+                    LocalAddress  LocalPort OwningProcess
+                    ------------  --------- -------------
+                    127.0.0.1          8787         24640
+                    127.0.0.1          8786         24640
+                    127.0.0.1          8081         24640
+                    """
+                    with dask.distributed.LocalCluster(n_workers=psutil.cpu_count(logical=True)-1,
+                                                       processes=True, threads_per_worker=1,
+                                                       host=SERVER_NAME, scheduler_port=SCHEDULER_PORT,
+                                                       dashboard_address=None):
+                        try:
+                            window.mainloop()
+                        finally:
+                            window.terminating = True
                 finally:
-                    window.terminating = True
                     httpd.shutdown()
                     httpd_thread.join()
         except OSError as e:

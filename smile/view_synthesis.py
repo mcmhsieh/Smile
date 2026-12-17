@@ -56,6 +56,7 @@ if not spyder_ide:
     if hasattr(IPython.get_ipython(), 'run_line_magic'):
         IPython.get_ipython().run_line_magic('matplotlib', 'qt')
 
+from cameras import geometric_intrinsic
 from image_filtering import rgb_to_gray, nan_gaussian_filter
 from weighting_functions import cauchy
 from fig_paging import setup_new_fig_page, stash_fig_page
@@ -179,7 +180,7 @@ if __name__ == '__main__':
         for prev_camera_extrinsic, camera_extrinsic in zip([None] + camera_extrinsics[:-1], camera_extrinsics):
             # The extrinsic matrix transforms from world coordinates to camera coordinates
             camera_lines = o3d.geometry.LineSet.create_camera_visualization(view_width_px=image_size[0], view_height_px=image_size[1],
-                                                                            intrinsic=camera_intrinsic,
+                                                                            intrinsic=geometric_intrinsic(camera_intrinsic),
                                                                             extrinsic=camera_extrinsic)
             camera_lines.paint_uniform_color([0, 0.5, 1])
             if prev_camera_extrinsic is not None:
@@ -259,44 +260,37 @@ if __name__ == '__main__':
     # Select target view synthesis frames by maximising a function of the frame mesh ray cast grid mapping score
     # and the relative surface area of the frame mesh.
 
-    ray_cast_cache = {}
+    ray_cast_scenes = []
+    for canvas_mesh in integrated_weighted_canvas_meshes:
+        scene = o3d.t.geometry.RaycastingScene()
+        scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(canvas_mesh))
+        ray_cast_scenes.append(scene)
+
     def ray_cast_grid_points(ref_frame_idx, camera_extrinsic, camera_intrinsic, w, h):
-        cache_key = (ref_frame_idx, tuple(map(tuple, camera_extrinsic)), tuple(map(tuple, camera_intrinsic)), w, h)
+        scene = ray_cast_scenes[ref_frame_idx]
 
-        if cache_key not in ray_cast_cache:
-            scene = o3d.t.geometry.RaycastingScene()
-            scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(integrated_weighted_canvas_meshes[ref_frame_idx]))
+        # Rays that exactly intersect vertices or edges may not register a raycasting hit due to floating point precision.
+        # In such cases, t_hit values are returned as NaN. Workaround by adding ray jitter / offset.
+        # TODO: Consider using multiple ray sampling
+        extrinsic_matrix = np.block([[np.identity(3), np.full((3, 1), fill_value=1e-6)], [0, 0, 0, 1]]) @ camera_extrinsic
+        rays = o3d.t.geometry.RaycastingScene.create_rays_pinhole(intrinsic_matrix=geometric_intrinsic(camera_intrinsic),
+                                                                  extrinsic_matrix=extrinsic_matrix,
+                                                                  width_px=w, height_px=h)
 
-            # Rays that exactly intersect vertices or edges may not register a raycasting hit due to floating point precision.
-            # In such cases, t_hit values are returned as NaN. Workaround by adding ray jitter / offset.
-            # TODO: Consider using multiple ray sampling
-            extrinsic_matrix = np.block([[np.identity(3), np.full((3, 1), fill_value=1e-6)], [0, 0, 0, 1]]) @ camera_extrinsic
-            rays = o3d.t.geometry.RaycastingScene.create_rays_pinhole(intrinsic_matrix=camera_intrinsic,
-                                                                      extrinsic_matrix=extrinsic_matrix,
-                                                                      width_px=w, height_px=h)
+        casted_rays = scene.cast_rays(rays)
+        depth_img = casted_rays['t_hit'].numpy()
+        no_intersection_mask = ~np.isfinite(depth_img)
+        depth_img[no_intersection_mask] = np.nan
 
-            casted_rays = scene.cast_rays(rays)
-            depth_img = casted_rays['t_hit'].numpy()
-            no_intersection_mask = ~np.isfinite(depth_img)
-            depth_img[no_intersection_mask] = np.nan
+        surface_normals = casted_rays['primitive_normals'].numpy()
+        surface_normals[no_intersection_mask, :] = np.nan
+        assert np.allclose(np.linalg.norm(surface_normals[~no_intersection_mask], axis=-1), 1)
 
-            surface_normals = casted_rays['primitive_normals'].numpy()
-            surface_normals[no_intersection_mask, :] = np.nan
-            assert np.allclose(np.linalg.norm(surface_normals[~no_intersection_mask], axis=-1), 1)
+        ray_directions = rays.numpy()[:, :, 3:]
+        ray_directions = ray_directions / np.linalg.norm(ray_directions, axis=-1, keepdims=True)
 
-            ray_directions = rays.numpy()[:, :, 3:]
-            ray_directions = ray_directions / np.linalg.norm(ray_directions, axis=-1, keepdims=True)
+        normal_coincidence_img = -np.sum(ray_directions * surface_normals, axis=-1)
 
-            normal_coincidence_img = -np.sum(ray_directions * surface_normals, axis=-1)
-
-            ray_cast_cache[cache_key] = (depth_img, normal_coincidence_img)
-
-            """
-            while len(ray_cast_cache) > 100:
-                del ray_cast_cache[next(iter(ray_cast_cache))]
-            """
-
-        depth_img, normal_coincidence_img = ray_cast_cache[cache_key]
         depth_predictions = depth_img.flatten()
 
         yg, xg = np.mgrid[0:h, 0:w].reshape((2, -1)).astype(int)
@@ -635,9 +629,9 @@ if __name__ == '__main__':
                                                   np.nansum(ref_xyzs_grid_surface_areas)))
         """
 
-        model_mapping_scores_cmap = get_frame_idxs_cmap(frame_synth_projection_frame_idxs, N=projection_error_images.shape[0])
-
         if ipython_env:
+            model_mapping_scores_cmap = get_frame_idxs_cmap(frame_synth_projection_frame_idxs, N=projection_error_images.shape[0])
+
             plt.figure('Interframe synthetic camera projection errors', figsize=(16, 10))
             setup_new_fig_page()
             plt.suptitle(f'ref_frame_idx: {ref_frame_idx}')
@@ -1284,21 +1278,21 @@ if __name__ == '__main__':
         target_frame_activations = torch.nn.functional.sigmoid(model_target_frames)
         loss_components = {}
 
-        #threshold = 0.9
-        #target_frame_exclusions = 1 / (1 + torch.pow(target_frame_activations[:, None] * model_interframe_support / (threshold / 3), 2))
-        #target_frame_exclusions = torch.exp(-0.5 * torch.pow(target_frame_activations[:, None] * model_interframe_support / (threshold / 3), 2))
-        #loss_components['exclusion'] = 1 / torch.mean(1 / target_frame_exclusions, dim=0)
-        #loss_components['exclusion'] = torch.exp(-0.5 * torch.sum(torch.pow(target_frame_activations[:, None] * model_interframe_support / (threshold / 3), 2), dim=0))
-        exp_factor = 99 * (1 - temperature) + 1
-        #exp_factor = 100
-        activated_frame_support = (torch.logsumexp(exp_factor * target_frame_activations[:, None] * model_interframe_support, dim=0) - np.log(target_frame_activations.shape[0])) / exp_factor
-        #loss_components['exclusion'] = torch.exp(-0.5 * torch.pow(activated_frame_support / (threshold / 3), 2))
-        loss_components['exclusion'] = torch.exp(-3.0 * activated_frame_support) * model_frame_synth_projection_scores
+        activated_interframe_support = target_frame_activations[:, None] * model_interframe_support
 
-        # Activation loss is low if either
-        # - the frame is not active (target_frame_activations is low), or
-        # - model_frame_synth_projection_scores is high when the frame is active (target_frame_activations is high)
-        loss_components['activations'] = 5.0 * (1 - temperature) * target_frame_activations * torch.exp(-1.5 * model_frame_synth_projection_scores)
+        #threshold = 0.9
+        #target_frame_exclusions = 1 / (1 + torch.pow(activated_interframe_support / (threshold / 3), 2))
+        #target_frame_exclusions = torch.exp(-0.5 * torch.pow(activated_interframe_support / (threshold / 3), 2))
+        #loss_components['exclusion'] = 1 / torch.mean(1 / target_frame_exclusions, dim=0)
+        #loss_components['exclusion'] = torch.exp(-0.5 * torch.sum(torch.pow(activated_interframe_support / (threshold / 3), 2), dim=0))
+        #exp_factor = 100 * (1 - temperature) + 10 * temperature
+        exp_factor = 100
+        activated_frame_support_apex = (torch.logsumexp(exp_factor * activated_interframe_support, dim=0) - np.log(model_target_frames.shape[0])) / exp_factor
+        #loss_components['exclusion'] = torch.exp(-0.5 * torch.pow(activated_frame_support_apex / (threshold / 3), 2))
+        loss_components['exclusion'] = torch.exp(-3.0 * activated_frame_support_apex) * model_frame_synth_projection_scores
+
+        # Activation loss penalises activation of target frames with low model_frame_synth_projection_scores
+        loss_components['activations'] = 0.5 * (1 - temperature) * model_target_frames.shape[0] * target_frame_activations * torch.exp(-1.5 * model_frame_synth_projection_scores)
 
         if False:
             sigma = 0.1
@@ -1306,9 +1300,20 @@ if __name__ == '__main__':
             p_x = torch.sum(torch.exp(-0.5 * torch.pow((target_frame_activations - x) / sigma, 2)), dim=1)
             p_x = p_x / torch.clamp(torch.sum(p_x), min=1e-4)
             # Divide by np.log(x.shape[0]) to calculate the entropy relative to that of a uniform distribution
-            loss_components['entropy'] = 0.1 * (1 - temperature) * -torch.sum(torch.log(torch.clamp(p_x, min=1e-4)) * p_x) / np.log(x.shape[0])
+            loss_components['activation_entropy'] = 0.1 * (1 - temperature) * -torch.sum(torch.log(torch.clamp(p_x, min=1e-4)) * p_x) / np.log(x.shape[0])
 
-        loss_components['information'] = 0.1 * (1 - temperature) * torch.log(1 + 100 * torch.mean(target_frame_activations))
+        if False:
+            loss_components['information'] = 0.1 * (1 - temperature) * torch.log(1 + 100 * torch.mean(target_frame_activations))
+        elif False:
+            interframe_support_distn = torch.nn.functional.softmax((activated_interframe_support - 0.5) * 9, dim=0)
+            # Divide by np.log(interframe_support_distn.shape[0]) to calculate the entropy relative to that of a uniform distribution
+            loss_components['support_entropy'] = 1.0 * (1 - temperature) * torch.pow(torch.sum(torch.log(torch.clamp(interframe_support_distn, min=1e-6)) * interframe_support_distn, dim=0) / np.log(interframe_support_distn.shape[0]), 2)
+        elif False:
+            loss_components['support_redundancy'] = 2.0 * (1 - temperature) * torch.pow(torch.mean(activated_interframe_support, dim=0), 2) / torch.clamp(torch.var(activated_interframe_support, dim=0), min=1e-4)
+        else:
+            #loss_components['support_excess'] = 0.5 * (1 - temperature) * torch.pow(torch.clamp(torch.sum(activated_interframe_support, dim=0) - activated_frame_support_apex, min=0), 2)
+            loss_components['support_excess'] = 0.1 * (1 - temperature) * torch.pow(torch.sum(activated_interframe_support, dim=0) - activated_frame_support_apex, 3)
+            #loss_components['support_excess'] = 0.5 * (1 - temperature) * torch.pow(torch.sum(activated_interframe_support, dim=0) - activated_frame_support_apex, 3) * model_frame_synth_projection_scores
 
         return sum(torch.mean(loss_component) for loss_component in loss_components.values()), loss_components
 
@@ -1802,7 +1807,7 @@ if __name__ == '__main__':
         for frame_idx, (prev_camera_extrinsic, camera_extrinsic) in enumerate(zip([None] + camera_extrinsics[:-1], camera_extrinsics)):
             # The extrinsic matrix transforms from world coordinates to camera coordinates
             camera_lines = o3d.geometry.LineSet.create_camera_visualization(view_width_px=image_size[0], view_height_px=image_size[1],
-                                                                            intrinsic=camera_intrinsic,
+                                                                            intrinsic=geometric_intrinsic(camera_intrinsic),
                                                                             extrinsic=camera_extrinsic)
             if frame_idx in embedding_frame_idxs:
                 weights = 1 / np.maximum(interframe_dissimilarities[frame_idx, target_frame_idxs], 1e-8)
@@ -2242,7 +2247,7 @@ if __name__ == '__main__':
         lr = 0.005
         num_steps = 20000
         convergence_criterion = {'atol': 1e-5, 'window_size': 500, 'min_num_steps': 2000}
-        optimiser = torch.optim.Adam([model_frames], lr=lr, fused=True)
+        optimiser = torch.optim.Adam([model_frames], lr=lr, fused=torch.get_default_device().type=='cuda')
         lr_lambda = lambda epoch: (np.sin(min((epoch + 1) / convergence_criterion['min_num_steps'], 0.5) * np.pi)
                                    * np.power(0.1, max(epoch - 0.5 * convergence_criterion['min_num_steps'], 0) / num_steps))
         scheduler = torch.optim.lr_scheduler.LambdaLR(optimiser, lr_lambda=lr_lambda)
@@ -2412,7 +2417,7 @@ if __name__ == '__main__':
         lr = 0.005
         num_steps = 10000
         convergence_criterion = {'atol': 1e-4, 'window_size': 500, 'min_num_steps': 1000}
-        optimiser = torch.optim.Adam([model_frame_intensity_transform_coeffs], lr=lr, fused=True)
+        optimiser = torch.optim.Adam([model_frame_intensity_transform_coeffs], lr=lr, fused=torch.get_default_device().type=='cuda')
         lr_lambda = lambda epoch: (np.sin(min((epoch + 1) / convergence_criterion['min_num_steps'], 0.5) * np.pi)
                                    * np.power(0.1, max(epoch - 0.5 * convergence_criterion['min_num_steps'], 0) / num_steps))
         scheduler = torch.optim.lr_scheduler.LambdaLR(optimiser, lr_lambda=lr_lambda)

@@ -46,6 +46,7 @@ if not spyder_ide:
     if hasattr(IPython.get_ipython(), 'run_line_magic'):
         IPython.get_ipython().run_line_magic('matplotlib', 'qt')
 
+from cameras import geometric_intrinsic
 from image_filtering import calc_image_point_weights
 from weighting_functions import gamma_softplus
 from fig_paging import setup_new_fig_page, stash_fig_page
@@ -836,7 +837,7 @@ if __name__ == '__main__':
     lr = 0.005
     num_steps = 10000
     convergence_criterion = {'rtol': 1e-4, 'window_size': 500, 'min_num_steps': 1000}
-    optimiser = torch.optim.Adam([model_rvecs, model_tvecs], lr=lr, fused=True)
+    optimiser = torch.optim.Adam([model_rvecs, model_tvecs], lr=lr, fused=torch.get_default_device().type=='cuda')
     lr_lambda = lambda epoch: (np.sin(min((epoch + 1) / convergence_criterion['min_num_steps'], 0.5) * np.pi)
                                * np.power(0.1, max(epoch - 0.5 * convergence_criterion['min_num_steps'], 0) / num_steps))
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimiser, lr_lambda=lr_lambda)
@@ -919,7 +920,7 @@ if __name__ == '__main__':
         for prev_camera_extrinsic, camera_extrinsic, frame_indices in zip([None] + frame_camera_extrinsics[:-1], frame_camera_extrinsics, frame_ordinals):
             # The extrinsic matrix transforms from world coordinates to camera coordinates
             camera_lines = o3d.geometry.LineSet.create_camera_visualization(view_width_px=image_size[0], view_height_px=image_size[1],
-                                                                            intrinsic=camera_matrix,
+                                                                            intrinsic=geometric_intrinsic(camera_matrix),
                                                                             extrinsic=camera_extrinsic)
             if frame_indices in key_frame_indices:
                 camera_lines.paint_uniform_color([0, 0.5, 1])

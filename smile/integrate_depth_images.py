@@ -54,6 +54,7 @@ if not spyder_ide:
     if hasattr(IPython.get_ipython(), 'run_line_magic'):
         IPython.get_ipython().run_line_magic('matplotlib', 'qt')
 
+from cameras import geometric_intrinsic
 from image_filtering import rgb_to_gray
 from weighting_functions import cauchy, gamma_softplus
 from fig_paging import setup_new_fig_page, stash_fig_page
@@ -170,7 +171,7 @@ if __name__ == '__main__':
         for prev_camera_extrinsic, camera_extrinsic in zip([None] + camera_extrinsics[:-1], camera_extrinsics):
             # The extrinsic matrix transforms from world coordinates to camera coordinates
             camera_lines = o3d.geometry.LineSet.create_camera_visualization(view_width_px=image_size[0], view_height_px=image_size[1],
-                                                                            intrinsic=camera_intrinsic,
+                                                                            intrinsic=geometric_intrinsic(camera_intrinsic),
                                                                             extrinsic=camera_extrinsic)
             camera_lines.paint_uniform_color([0, 0.5, 1])
             if prev_camera_extrinsic is not None:
@@ -557,8 +558,10 @@ if __name__ == '__main__':
     # and preserve the field of view of the camera as it recedes (akin to a dolly zoom).
     # As the camera gets further away, projection lines become more parallel and the view approaches isometric projection.
     camera_pull_back_z = 10
-    synthetic_camera_zoom = {(640, 360): 0.5, (480, 640): 0.55}[image_size] * (camera_pull_back_z / 8 + 1)
-    camera_intrinsic_synthetic = np.block([[camera_intrinsic[:2, :2] * synthetic_camera_zoom, camera_intrinsic[:2, 2:] + np.array(image_size)[:, None]], [0, 0, 1]])
+    synthetic_camera_zoom = 0.5 * 360 / np.mean(np.diag(camera_intrinsic)[:2]) * (camera_pull_back_z / 8 + 1)
+    camera_intrinsic_synthetic = np.block([[camera_intrinsic[:2, :2] * synthetic_camera_zoom,
+                                            (camera_intrinsic[:2, 2:] + 0.5) * synthetic_camera_zoom - 0.5],
+                                           [0, 0, 1]])
     synthetic_camera_extrinsics = [np.block([[np.identity(3), np.array([0, 0, camera_pull_back_z])[:, None]], [0, 0, 0, 1]]) @ camera_extrinsic
                                    for camera_extrinsic in camera_extrinsics]
 
@@ -578,7 +581,7 @@ if __name__ == '__main__':
             rgbd_pcd = o3d.geometry.PointCloud.create_from_rgbd_image(rgbd_image,
                                                                       o3d.camera.PinholeCameraIntrinsic(depth_img.shape[1],
                                                                                                         depth_img.shape[0],
-                                                                                                        camera_intrinsic),
+                                                                                                        geometric_intrinsic(camera_intrinsic)),
                                                                       camera_extrinsics[rgbd_frame_idx])
 
             voxel_size = 0.5
@@ -1133,7 +1136,7 @@ if __name__ == '__main__':
             for rgbd_frame_idx, (prev_camera_extrinsic, camera_extrinsic) in enumerate(zip([None] + camera_extrinsics[:-1], camera_extrinsics)):
                 # The extrinsic matrix transforms from world coordinates to camera coordinates
                 camera_lines = o3d.geometry.LineSet.create_camera_visualization(view_width_px=image_size[0], view_height_px=image_size[1],
-                                                                                intrinsic=camera_intrinsic,
+                                                                                intrinsic=geometric_intrinsic(camera_intrinsic),
                                                                                 extrinsic=camera_extrinsic)
                 camera_lines.paint_uniform_color([0, 0.5, 1])
                 if prev_camera_extrinsic is not None:
@@ -1158,7 +1161,7 @@ if __name__ == '__main__':
                 rgbd_pcd = o3d.geometry.PointCloud.create_from_rgbd_image(rgbd_image,
                                                                           o3d.camera.PinholeCameraIntrinsic(np.array(rgbd_image.depth).shape[1],
                                                                                                             np.array(rgbd_image.depth).shape[0],
-                                                                                                            camera_intrinsic_stepped),
+                                                                                                            geometric_intrinsic(camera_intrinsic_stepped)),
                                                                           synthetic_camera_extrinsic)
 
                 vis.add_geometry(rgbd_pcd, reset_bounding_box=False)
@@ -1271,7 +1274,7 @@ if __name__ == '__main__':
     lr = 0.005
     num_steps = 20000
     convergence_criterion = {'atol': 1e-4, 'window_size': 500, 'min_num_steps': 1000}
-    optimiser = torch.optim.Adam([model_depths], lr=lr, fused=True)
+    optimiser = torch.optim.Adam([model_depths], lr=lr, fused=torch.get_default_device().type=='cuda')
     lr_lambda = lambda epoch: (np.sin(min((epoch + 1) / convergence_criterion['min_num_steps'], 0.5) * np.pi)
                                * np.power(0.1, max(epoch - 0.5 * convergence_criterion['min_num_steps'], 0) / num_steps))
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimiser, lr_lambda=lr_lambda)
@@ -1320,7 +1323,7 @@ if __name__ == '__main__':
     lr = 0.005
     num_steps = 10000
     convergence_criterion = {'atol': 1e-4, 'window_size': 500, 'min_num_steps': 1000}
-    optimiser = torch.optim.Adam([model_depths], lr=lr, fused=True)
+    optimiser = torch.optim.Adam([model_depths], lr=lr, fused=torch.get_default_device().type=='cuda')
     lr_lambda = lambda epoch: (np.sin(min((epoch + 1) / convergence_criterion['min_num_steps'], 0.5) * np.pi)
                                * np.power(0.1, max(epoch - 0.5 * convergence_criterion['min_num_steps'], 0) / num_steps))
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimiser, lr_lambda=lr_lambda)
@@ -1438,7 +1441,7 @@ if __name__ == '__main__':
             for rgbd_frame_idx, (prev_camera_extrinsic, camera_extrinsic) in enumerate(zip([None] + camera_extrinsics[:-1], camera_extrinsics)):
                 # The extrinsic matrix transforms from world coordinates to camera coordinates
                 camera_lines = o3d.geometry.LineSet.create_camera_visualization(view_width_px=image_size[0], view_height_px=image_size[1],
-                                                                                intrinsic=camera_intrinsic,
+                                                                                intrinsic=geometric_intrinsic(camera_intrinsic),
                                                                                 extrinsic=camera_extrinsic)
                 camera_lines.paint_uniform_color([0, 0.5, 1])
                 if prev_camera_extrinsic is not None:
@@ -1465,7 +1468,7 @@ if __name__ == '__main__':
                 rgbd_pcd = o3d.geometry.PointCloud.create_from_rgbd_image(rgbd_image,
                                                                           o3d.camera.PinholeCameraIntrinsic(np.array(rgbd_image.depth).shape[1],
                                                                                                             np.array(rgbd_image.depth).shape[0],
-                                                                                                            camera_intrinsic_stepped),
+                                                                                                            geometric_intrinsic(camera_intrinsic_stepped)),
                                                                           synthetic_camera_extrinsic)
 
                 vis.add_geometry(rgbd_pcd, reset_bounding_box=False)
@@ -1580,7 +1583,7 @@ if __name__ == '__main__':
             for rgbd_frame_idx, (prev_camera_extrinsic, camera_extrinsic) in enumerate(zip([None] + camera_extrinsics[:-1], camera_extrinsics)):
                 # The extrinsic matrix transforms from world coordinates to camera coordinates
                 camera_lines = o3d.geometry.LineSet.create_camera_visualization(view_width_px=image_size[0], view_height_px=image_size[1],
-                                                                                intrinsic=camera_intrinsic,
+                                                                                intrinsic=geometric_intrinsic(camera_intrinsic),
                                                                                 extrinsic=camera_extrinsic)
                 camera_lines.paint_uniform_color([0, 0.5, 1])
                 if prev_camera_extrinsic is not None:

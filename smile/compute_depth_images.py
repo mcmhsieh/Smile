@@ -46,6 +46,7 @@ if not spyder_ide:
     if hasattr(IPython.get_ipython(), 'run_line_magic'):
         IPython.get_ipython().run_line_magic('matplotlib', 'qt')
 
+from cameras import geometric_intrinsic
 from image_filtering import normalise_img_intensities
 from fig_paging import setup_new_fig_page, stash_fig_page
 
@@ -197,7 +198,7 @@ if __name__ == '__main__':
         for prev_camera_extrinsic, camera_extrinsic in zip([None] + camera_extrinsics[:-1], camera_extrinsics):
             # The extrinsic matrix transforms from world coordinates to camera coordinates
             camera_lines = o3d.geometry.LineSet.create_camera_visualization(view_width_px=image_size[0], view_height_px=image_size[1],
-                                                                            intrinsic=camera_intrinsic,
+                                                                            intrinsic=geometric_intrinsic(camera_intrinsic),
                                                                             extrinsic=camera_extrinsic)
             camera_lines.paint_uniform_color([0, 0.5, 1])
             if prev_camera_extrinsic is not None:
@@ -473,7 +474,7 @@ if __name__ == '__main__':
         tb2 = (np.min(uvs2[1, :]), np.max(uvs2[1, :]))
 
         img_height = int(np.ceil(max(tb1[1], tb2[1]) - min(tb1[0], tb2[0])))
-        cy = 0.5 * (img_height - 1) - np.mean(tb2 + tb2)
+        cy = 0.5 * (img_height - 1) - np.mean(tb1 + tb2)
 
         # Enclose each camera projection of the common view frustum in each horizontal image axis
         lr1 = (np.min(uvs1[0, :]), np.max(uvs1[0, :]))
@@ -947,7 +948,7 @@ if __name__ == '__main__':
         rgbd_pcd = o3d.geometry.PointCloud.create_from_rgbd_image(rgbd_image,
                                                                   o3d.camera.PinholeCameraIntrinsic(np.array(rgbd_image.depth).shape[1],
                                                                                                     np.array(rgbd_image.depth).shape[0],
-                                                                                                    camera_intrinsic),
+                                                                                                    geometric_intrinsic(camera_intrinsic)),
                                                                   np.identity(4))
         rgbd_pcd.estimate_normals(search_param=o3d.geometry.KDTreeSearchParamHybrid(radius=2.0, max_nn=30))
         rgbd_pcd.orient_normals_towards_camera_location(camera_location=np.array([0, 0, 0]))
@@ -1145,7 +1146,7 @@ if __name__ == '__main__':
             for rgbd_frame_idx, (prev_camera_extrinsic, camera_extrinsic) in enumerate(zip([None] + camera_extrinsics[:-1], camera_extrinsics)):
                 # The extrinsic matrix transforms from world coordinates to camera coordinates
                 camera_lines = o3d.geometry.LineSet.create_camera_visualization(view_width_px=image_size[0], view_height_px=image_size[1],
-                                                                                intrinsic=camera_intrinsic,
+                                                                                intrinsic=geometric_intrinsic(camera_intrinsic),
                                                                                 extrinsic=camera_extrinsic)
                 camera_lines.paint_uniform_color([0, 0.5, 1])
                 if prev_camera_extrinsic is not None:
@@ -1173,7 +1174,7 @@ if __name__ == '__main__':
                         rgbd_pcd = o3d.geometry.PointCloud.create_from_rgbd_image(rgbd_image,
                                                                                   o3d.camera.PinholeCameraIntrinsic(np.array(rgbd_image.depth).shape[1],
                                                                                                                     np.array(rgbd_image.depth).shape[0],
-                                                                                                                    camera_intrinsic),
+                                                                                                                    geometric_intrinsic(camera_intrinsic)),
                                                                                   camera_extrinsic)
                         #rgbd_pcd = rgbd_pcd.voxel_down_sample(voxel_size=0.1)
                         rgbd_pcd = rgbd_pcd.crop(o3d.geometry.AxisAlignedBoundingBox([-100, -100, -100], [100, 100, 100]))

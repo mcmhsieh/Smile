@@ -17,7 +17,6 @@ import argparse
 import pathlib
 import shutil
 import pickle
-import json
 import concurrent.futures
 
 import numpy as np
@@ -40,6 +39,7 @@ if not spyder_ide:
     if hasattr(IPython.get_ipython(), 'run_line_magic'):
         IPython.get_ipython().run_line_magic('matplotlib', 'qt')
 
+from cameras import get_camera_parameters
 from image_filtering import img_to_normed_gray
 
 from pipeline_server import start_pipeline_server, post_to_pipeline_server, get_queue_from_pipeline_server
@@ -138,32 +138,9 @@ if __name__ == '__main__':
     make_model = make_models.pop()
     print('make, model', make_model)
 
-    assert make_model in [('YPC', 'TX806-XRH-401'), ('MoLink Technology', 'iTiMO-0877')]
-    assert image_size in [(1280, 720), (480, 640)]
-
     # %%
 
-    if make_model == ('YPC', 'TX806-XRH-401'):
-        # u = fx*X/Z + cx, v = fy*Y/Z + cy
-        # at Z~10mm, the 360px height of the view is ~10mm,
-        # i.e. 360 = fy * 10 / 10
-        # so, the angle of view is ~83° horizontally and ~53° degrees vertically (2 * arctan([320, 180] / 360))
-        assert image_size[0] % 2 == 0 and image_size[1] % 2 == 0
-        resized_image_size = image_size[0] // 2, image_size[1] // 2
-        w, h = resized_image_size
-        camera_matrix = np.array([[360, 0,   (w - 1) / 2],
-                                  [0,   360, (h - 1) / 2],
-                                  [0,   0,   1]], dtype=np.float32)
-    else:
-        # u = fx*X/Z + cx, v = fy*Y/Z + cy
-        # at Z~15mm, the 480px width of the view ~23mm
-        # i.e. 480 = fx * 23 / 15
-        # so, the angle of view is ~75° horizontally and ~91° degrees vertically (2 * arctan([240, 320] / 315))
-        resized_image_size = image_size
-        w, h = resized_image_size
-        camera_matrix = np.array([[315, 0,   (w - 1) / 2],
-                                  [0,   315, (h - 1) / 2],
-                                  [0,   0,   1]], dtype=np.float32)
+    resized_image_size, camera_matrix, undistort_map, illumination_ratio = get_camera_parameters(make_model, image_size)
 
     output_path = output_dirpath / 'camera_metadata.pickle'
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -173,32 +150,6 @@ if __name__ == '__main__':
                      'resized_image_size': resized_image_size,
                      'camera_matrix': camera_matrix},
                     pickle_file)
-
-    # %%
-
-    undistort_params_json = """{"cameraMatrix": [[315.0, 0.0, 274.23481258710376], [0.0, 315.0, 297.55316870900424], [0.0, 0.0, 1.0]],
-                                "distCoeffs": [[0.03504473236937664, 0.18387314261095278, 0.0, 0.0, 0.013485540082224235, -0.007180951148317086, 0.20023798541961774, 0.017328421521990087, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
-                                "newCameraMatrix": [[321.2154556105719, 0.0, 274.2346478179097], [0.0, 321.2154556105719, 297.21078826487064], [0.0, 0.0, 1.0]],
-                                "size": [480, 640]}"""
-    undistort_params = {key: np.array(value) for key, value in json.loads(undistort_params_json).items()}
-
-    # https://docs.opencv.org/4.10.0/d9/d0c/group__calib3d.html#ga7dfb72c9cf9780a347fbe3d1c47e5d5a
-    # R: Optional rectification transformation in the object space (3x3 matrix).
-    #    R1 or R2, computed by #stereoRectify can be passed here.
-    #    If the matrix is empty, the identity transformation is assumed.
-    #    In #initUndistortRectifyMap R assumed to be an identity matrix.
-    undistort_map, _ = cv2.initUndistortRectifyMap(**undistort_params, R=None, m1type=cv2.CV_32FC2)
-
-    undistort_maps = {('MoLink Technology', 'iTiMO-0877'): undistort_map}
-
-    # %%
-
-    cxy = np.array([244.47356419, 319.6843304])
-
-    yfg, xfg = np.mgrid[:h, :w]
-    illumination_ratio = (np.sum(np.power((np.stack([xfg, yfg], axis=-1) - cxy) / np.diag(camera_matrix)[:2], 2), axis=-1) + 1)
-
-    illumination_ratios = {('MoLink Technology', 'iTiMO-0877'): illumination_ratio}
 
     # %%
 
@@ -219,15 +170,16 @@ if __name__ == '__main__':
 
         # Filter JPEG compression artifacts
         # smallest resolvable object is approximately 5x5 pixels for YPC TX806-XRH-401 1280x720 images
-        if make_model == ('MoLink Technology', 'iTiMO-0877'):
-            image = cv2.resize(image, (0, 0), fx=2, fy=2, interpolation=cv2.INTER_LINEAR)
+        fxy = 2 * np.array(resized_image_size) / np.array(image_size)
+        if not np.allclose(fxy, 1):
+            image = cv2.resize(image, (0, 0), fx=fxy[0], fy=fxy[1], interpolation=cv2.INTER_LINEAR)
         ksize = (7, 7)
         image = np.clip(cv2.GaussianBlur(image.astype(np.float32), ksize, sigmaX=0, sigmaY=0, borderType=cv2.BORDER_CONSTANT)
                         / cv2.GaussianBlur(np.ones(image.shape, dtype=np.float32), ksize, sigmaX=0, sigmaY=0, borderType=cv2.BORDER_CONSTANT), 0, 255).astype(np.uint8)
         image = cv2.resize(image, (0, 0), fx=0.5, fy=0.5, interpolation=cv2.INTER_LINEAR)
 
-        if make_model in undistort_maps:
-            image = cv2.remap(image, undistort_maps[make_model], None, cv2.INTER_LINEAR)
+        if undistort_map is not None:
+            image = cv2.remap(image, undistort_map, None, cv2.INTER_LINEAR)
 
         assert np.allclose(image.shape[1::-1], (camera_matrix[:2, 2] + 0.5) * 2)
 
@@ -264,8 +216,9 @@ if __name__ == '__main__':
                                          / cv2.GaussianBlur(np.ones(inpainted_img.shape, dtype=np.float32), ksize, sigmaX=0, sigmaY=0, borderType=cv2.BORDER_CONSTANT), 0, 255).astype(np.uint8)
         filtered_inpainted_img[~img_mask] = image[~img_mask]
 
-        if make_model in illumination_ratios:
-            illumination_ratio = illumination_ratios[make_model]
+        if illumination_ratio is not None:
+            # Moderate the illumination ratio for cases where overcompensation arises because e.g. some parts of
+            # the object surface are very close to the camera and LEDs
             overcompensation = (np.max(filtered_inpainted_img, axis=-1).astype(np.float32) * illumination_ratio
                                 / (specular_low_high_thresholds['low'] / np.sqrt(illumination_ratio)))
 
@@ -280,10 +233,10 @@ if __name__ == '__main__':
                                 / cv2.GaussianBlur(np.ones(overcompensation.shape, dtype=np.float32), ksize, sigmaX=0, sigmaY=0, borderType=cv2.BORDER_CONSTANT))
             overcompensation = cv2.resize(overcompensation, (0, 0), fx=4, fy=4, interpolation=cv2.INTER_LINEAR)
 
-            illumination_ratio = illumination_ratio / np.maximum(1, overcompensation)
+            moderated_illumination_ratio = illumination_ratio / np.maximum(1, overcompensation)
 
-            image = np.clip(np.round(image.astype(np.float32) * illumination_ratio[:, :, None]), 0, 255).astype(np.uint8)
-            filtered_inpainted_img = np.clip(np.round(filtered_inpainted_img.astype(np.float32) * illumination_ratio[:, :, None]), 0, 255).astype(np.uint8)
+            image = np.clip(np.round(image.astype(np.float32) * moderated_illumination_ratio[:, :, None]), 0, 255).astype(np.uint8)
+            filtered_inpainted_img = np.clip(np.round(filtered_inpainted_img.astype(np.float32) * moderated_illumination_ratio[:, :, None]), 0, 255).astype(np.uint8)
 
         filename = f'{frame_time.strftime("%Y%m%d-%H%M%S%f")}.{frame_index:03d}.resized.png'
         output_path = output_dirpath / filename

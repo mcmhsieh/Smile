@@ -40,6 +40,8 @@ if not spyder_ide:
     if hasattr(IPython.get_ipython(), 'run_line_magic'):
         IPython.get_ipython().run_line_magic('matplotlib', 'qt')
 
+from cameras import geometric_intrinsic
+
 from pipeline_server import start_pipeline_server, post_to_pipeline_server, get_queue_from_pipeline_server
 
 
@@ -64,7 +66,7 @@ def visualise_geometries(geometries, image_size, camera_intrinsic, lookat, up, f
     vis.create_window(width=1024, height=768, left=200, top=200)
 
     camera_lines = o3d.geometry.LineSet.create_camera_visualization(view_width_px=image_size[0], view_height_px=image_size[1],
-                                                                    intrinsic=camera_intrinsic,
+                                                                    intrinsic=geometric_intrinsic(camera_intrinsic),
                                                                     extrinsic=np.identity(4))
     camera_lines.paint_uniform_color([0, 0.5, 1])
 
@@ -214,7 +216,7 @@ if __name__ == '__main__':
         # Rays that exactly intersect vertices or edges may not register a raycasting hit due to floating point precision.
         # However in this case, since void pixels at the edge of any triangle have minimal impact on rendering,
         # there is no need to rectify this.
-        rays = o3d.t.geometry.RaycastingScene.create_rays_pinhole(intrinsic_matrix=camera_intrinsic_scaled,
+        rays = o3d.t.geometry.RaycastingScene.create_rays_pinhole(intrinsic_matrix=geometric_intrinsic(camera_intrinsic_scaled),
                                                                   extrinsic_matrix=np.identity(4),
                                                                   width_px=wj, height_px=hj)
 
@@ -249,7 +251,7 @@ if __name__ == '__main__':
         # Rays that exactly intersect vertices or edges may not register a raycasting hit due to floating point precision.
         # However in this case, since void pixels at the edge of any triangle have minimal impact on rendering,
         # there is no need to rectify this.
-        rays = o3d.t.geometry.RaycastingScene.create_rays_pinhole(intrinsic_matrix=camera_intrinsic_scaled,
+        rays = o3d.t.geometry.RaycastingScene.create_rays_pinhole(intrinsic_matrix=geometric_intrinsic(camera_intrinsic_scaled),
                                                                   extrinsic_matrix=np.identity(4),
                                                                   width_px=wj, height_px=hj)
 
@@ -302,8 +304,8 @@ if __name__ == '__main__':
             import trimesh.viewer
 
             trimesh_camera = trimesh.scene.cameras.Camera(name='camera', resolution=material_image.shape[:2],
-                                                          focal=np.diag(synthetic_camera_intrinsic)[:2])
-            trimesh_scene = trimesh.Scene(geometry=[tri_mesh],  camera=trimesh_camera)
+                                                          focal=np.diag(geometric_intrinsic(synthetic_camera_intrinsic))[:2])
+            trimesh_scene = trimesh.Scene(geometry=[tri_mesh], camera=trimesh_camera)
 
             output_path = output_dirpath / (input_path.stem + '.trimesh.scene.html')
             output_path.parent.mkdir(parents=True, exist_ok=True)
